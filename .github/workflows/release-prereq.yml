@@ -145,6 +145,20 @@ jobs:
           fi
           echo "develop is ${AHEAD} commits ahead of main"
 
+      # The post-release merge and version bump keep develop ahead of main with nothing new to release
+      - name: Pre-validate develop changes more than its version
+        env:
+          SQUASH_BOUNDARY: ${{ steps.boundary.outputs.sha }}
+        run: |
+          BASE="$SQUASH_BOUNDARY"
+          while [[ "$(git log -1 --format=%s "$BASE")" == "Bump version to "* ]]; do
+            BASE=$(git rev-parse "${BASE}^")
+          done
+          if git diff --quiet main "$BASE"; then
+            echo "::error::develop has no changes over main beyond a version bump; nothing to release."
+            exit 1
+          fi
+
       - name: Read release version
         id: read-version
         uses: alexdlaird/shipshape/read-version@v1
