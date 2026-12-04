@@ -235,6 +235,8 @@ jobs:
 
             ${{ steps.prepare.outputs.release-notes }}
 
+            ${{ steps.prepare.outputs.co-authors }}
+
       - name: Verify main is the tested code
         uses: alexdlaird/shipshape/verify-tree@v1
         with:
