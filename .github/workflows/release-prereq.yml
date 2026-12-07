@@ -211,6 +211,7 @@ jobs:
           repo-slug: ${{ inputs.repo_slug }}
           workflow: ${{ inputs.ci_workflow }}
           dispatch-inputs: ${{ inputs.ci_dispatch_inputs }}
+          timeout-minutes: '120'
 
       # Fresh, since the wait can outlast the first App token's hour
       - name: Generate GitHub App token for the commit
