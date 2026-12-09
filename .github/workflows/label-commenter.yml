@@ -16,8 +16,40 @@ jobs:
         with:
           ref: main
 
+      - name: Read config
+        run: yq -o=json '.' .github/label-commenter-config.yml > "$RUNNER_TEMP/label-commenter-config.json"
+
       - name: Label Commenter
-        uses: peaceiris/actions-label-commenter@v1
+        uses: actions/github-script@v8
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          config_file: .github/label-commenter-config.yml
+          script: |
+            const fs = require('fs');
+            const config = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/label-commenter-config.json`, 'utf8'));
+            const { action, label, issue, pull_request: pullRequest } = context.payload;
+
+            const rule = config.labels?.find((entry) => entry.name === label?.name)?.[action]?.[pullRequest ? 'pr' : 'issue'];
+            if (!rule) return;
+
+            const target = { ...context.repo, issue_number: (pullRequest ?? issue).number };
+            if (rule.body) {
+              await github.rest.issues.createComment({ ...target, body: rule.body });
+            }
+
+            switch (rule.action) {
+              case undefined:
+                break;
+              case 'close':
+                await github.rest.issues.update({ ...target, state: 'closed' });
+                break;
+              case 'open':
+                await github.rest.issues.update({ ...target, state: 'open' });
+                break;
+              case 'lock':
+                await github.rest.issues.lock(target);
+                break;
+              case 'unlock':
+                await github.rest.issues.unlock(target);
+                break;
+              default:
+                core.setFailed(`Unknown action "${rule.action}" for label "${label.name}"`);
+            }
