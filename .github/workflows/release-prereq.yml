@@ -50,7 +50,7 @@ on:
         description: "The released version (develop's)"
         value: ${{ jobs.prereq.outputs.version }}
       squash_commit_sha:
-        description: "SHA of the new squash commit on main"
+        description: "SHA of the release's squash commit on main"
         value: ${{ jobs.prereq.outputs.squash_commit_sha }}
       squash_boundary_sha:
         description: "The develop SHA that was squashed into main"
@@ -75,7 +75,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     outputs:
       version: ${{ steps.read-version.outputs.version }}
-      squash_commit_sha: ${{ steps.push.outputs.commit }}
+      squash_commit_sha: ${{ steps.push.outputs.commit || steps.reuse.outputs.commit }}
       squash_boundary_sha: ${{ steps.boundary.outputs.sha }}
       build_run_id: ${{ steps.wait-for-build.outputs.run-id }}
       release_notes: ${{ steps.prepare.outputs.release-notes }}
@@ -97,9 +97,11 @@ jobs:
           echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/bot.gitconfig" >> "$GITHUB_ENV"
           echo "GIT_CONFIG_NOSYSTEM=1" >> "$GITHUB_ENV"
 
+      # github.token lasts the whole job; the App token's hour can end during the CI wait, before the commit step
+      # pulls main with these credentials
       - uses: actions/checkout@v6
         with:
-          token: ${{ steps.app-token.outputs.token }}
+          token: ${{ github.token }}
           fetch-depth: 0
           ref: main
 
@@ -112,52 +114,22 @@ jobs:
           echo "user-id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
 
       - name: Configure git
+        id: git-identity
         env:
           APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
           USER_ID: ${{ steps.bot-user.outputs.user-id }}
         run: |
+          EMAIL="${USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
           git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git config user.email "$EMAIL"
+          echo "email=${EMAIL}" >> "$GITHUB_OUTPUT"
 
       - name: Fetch develop
         run: git fetch origin develop
 
-      - name: Pre-validate main is merged into develop
-        run: |
-          # A release that stopped after pushing main (cancelled, or its cleanup failed) leaves main with commits
-          # develop doesn't have; squashing on top of them loses that release.
-          if ! git merge-base --is-ancestor main origin/develop; then
-            LAST=$(git log -1 --format='%h %s' main)
-            echo "::error::main has commits develop doesn't (last: ${LAST}). Merge main into develop first (keep develop's code and main's changelog), tag main's release commit if it has no tag, then re-run."
-            exit 1
-          fi
-
       - name: Record squash boundary
         id: boundary
         run: echo "sha=$(git rev-parse origin/develop)" >> "$GITHUB_OUTPUT"
-
-      - name: Pre-validate develop ahead of main
-        run: |
-          AHEAD=$(git rev-list --count main..origin/develop)
-          if [ "$AHEAD" -eq 0 ]; then
-            echo "::error::develop has no new commits over main; nothing to release."
-            exit 1
-          fi
-          echo "develop is ${AHEAD} commits ahead of main"
-
-      # The post-release merge and version bump keep develop ahead of main with nothing new to release
-      - name: Pre-validate develop changes more than its version
-        env:
-          SQUASH_BOUNDARY: ${{ steps.boundary.outputs.sha }}
-        run: |
-          BASE="$SQUASH_BOUNDARY"
-          while [[ "$(git log -1 --format=%s "$BASE")" == "Bump version to "* ]]; do
-            BASE=$(git rev-parse "${BASE}^")
-          done
-          if git diff --quiet main "$BASE"; then
-            echo "::error::develop has no changes over main beyond a version bump; nothing to release."
-            exit 1
-          fi
 
       - name: Read release version
         id: read-version
@@ -168,15 +140,56 @@ jobs:
           version-parts: ${{ inputs.version_parts }}
           ref: ${{ steps.boundary.outputs.sha }}
 
+      - name: Pre-validate main has nothing develop lacks, or only releases it supersedes
+        id: stranded
+        uses: alexdlaird/shipshape/check-stranded@v1
+        with:
+          tested-sha: ${{ steps.boundary.outputs.sha }}
+          version: ${{ steps.read-version.outputs.version }}
+          author-email: ${{ steps.git-identity.outputs.email }}
+          changelog: ${{ inputs.changelog }}
+
+      - name: Pre-validate develop ahead of main
+        run: |
+          AHEAD=$(git rev-list --count main..origin/develop)
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "::error::develop has no new commits over main; nothing to release."
+            exit 1
+          fi
+          echo "develop is ${AHEAD} commits ahead of main"
+
+      # The post-release merge and version bump keep develop ahead of main with nothing new to release. Compares with
+      # the last release develop has: a superseded release on main may already hold develop's code.
+      - name: Pre-validate develop changes more than its version
+        env:
+          SQUASH_BOUNDARY: ${{ steps.boundary.outputs.sha }}
+        run: |
+          BASE="$SQUASH_BOUNDARY"
+          while [[ "$(git log -1 --format=%s "$BASE")" == "Bump version to "* ]]; do
+            BASE=$(git rev-parse "${BASE}^")
+          done
+          if git diff --quiet "$(git merge-base main "$SQUASH_BOUNDARY")" "$BASE"; then
+            echo "::error::develop has no changes over main beyond a version bump; nothing to release."
+            exit 1
+          fi
+
       - name: Pre-validate version is unreleased
         uses: alexdlaird/shipshape/check-unreleased@v1
         with:
           version: ${{ steps.read-version.outputs.version }}
 
+      # Over a superseded release, main's tree becomes develop's outright: a merge would replay that release's
+      # changes, and its CHANGELOG section, against develop's.
       - name: Squash develop into main
         env:
           SQUASH_BOUNDARY: ${{ steps.boundary.outputs.sha }}
-        run: git merge --squash "$SQUASH_BOUNDARY"
+          SUPERSEDING: ${{ steps.stranded.outputs.superseding }}
+        run: |
+          if [ "$SUPERSEDING" = "true" ]; then
+            git read-tree -u --reset "$SQUASH_BOUNDARY"
+          else
+            git merge --squash "$SQUASH_BOUNDARY"
+          fi
 
       - name: Prepare release notes (and CHANGELOG)
         id: prepare
@@ -202,6 +215,16 @@ jobs:
           tested-sha: ${{ steps.boundary.outputs.sha }}
           changelog: ${{ inputs.changelog }}
 
+      # A superseded release that is already develop's code is this release's commit
+      - name: Reuse the superseded release
+        id: reuse
+        if: steps.stranded.outputs.superseding == 'true'
+        run: |
+          if [ -z "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "main's $(git log -1 --format='%h %s') is already develop's code; releasing it"
+          fi
+
       - name: Wait for the develop push run to succeed
         id: wait-for-build
         uses: alexdlaird/shipshape/wait-for-ci@v1
@@ -224,6 +247,7 @@ jobs:
 
       - name: Commit squash to main (signed, keeping file modes)
         id: push
+        if: steps.reuse.outputs.commit == ''
         uses: IAreKyleW00t/verified-bot-commit@v2.3.5
         with:
           token: ${{ steps.commit-token.outputs.token }}
@@ -242,13 +266,13 @@ jobs:
         uses: alexdlaird/shipshape/verify-tree@v1
         with:
           tested-sha: ${{ steps.boundary.outputs.sha }}
-          commit: ${{ steps.push.outputs.commit }}
+          commit: ${{ steps.push.outputs.commit || steps.reuse.outputs.commit }}
           changelog: ${{ inputs.changelog }}
 
       - name: Add release to job summary
         env:
           VERSION: ${{ steps.read-version.outputs.version }}
-          SHA: ${{ steps.push.outputs.commit }}
+          SHA: ${{ steps.push.outputs.commit || steps.reuse.outputs.commit }}
           REPO_SLUG: ${{ inputs.repo_slug }}
         run: |
           {
