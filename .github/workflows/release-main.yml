@@ -58,6 +58,26 @@ jobs:
       VERSION_PATTERN: ${{ inputs.version_pattern }}
 
     steps:
+      - name: Record the tested commit
+        id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          SHA=$(gh api "repos/${REPO_SLUG}/commits/main" --jq .sha)
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for main's Build to pass
+        uses: alexdlaird/shipshape/wait-for-ci@v1
+        with:
+          token: ${{ github.token }}
+          sha: ${{ steps.tested.outputs.sha }}
+          branch: main
+          repo-slug: ${{ github.repository }}
+          workflow: build.yml
+          timeout-minutes: 120
+
+      # After the wait, which can outlast the App token's hour
       - name: Generate GitHub App token
         id: app-token
         uses: actions/create-github-app-token@v3
@@ -71,19 +91,15 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Record the tested commit
-        id: tested
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Wait for main's Build to pass
-        uses: alexdlaird/shipshape/wait-for-ci@v1
-        with:
-          token: ${{ github.token }}
-          sha: ${{ steps.tested.outputs.sha }}
-          branch: main
-          repo-slug: ${{ github.repository }}
-          workflow: build.yml
-          timeout-minutes: 30
+      - name: Verify main is still the tested commit
+        env:
+          TESTED_SHA: ${{ steps.tested.outputs.sha }}
+        run: |
+          HEAD_SHA=$(git rev-parse HEAD)
+          if [ "$HEAD_SHA" != "$TESTED_SHA" ]; then
+            echo "::error::main moved during release (was ${TESTED_SHA:0:7}, now ${HEAD_SHA:0:7}). Re-run."
+            exit 1
+          fi
 
       - name: Read the current version
         id: current
