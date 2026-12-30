@@ -1,8 +1,9 @@
-name: Retry Unacquired Jobs
+name: Check Runners (Retry jobs that never got one)
 
 # Re-runs a run that failed only because GitHub never gave one of its jobs a runner, until they all get one. The caller
 # triggers on `workflow_run` with the names of the workflows to cover. Leave out any that release or deploy: a re-run
-# repeats the jobs that depend on the retried one, like a release's cleanup.
+# repeats the jobs that depend on the retried one, like a release's cleanup. It runs whatever the conclusion, so a run
+# with nothing to retry shows as passed, not skipped.
 on:
   workflow_call:
 
@@ -14,10 +15,8 @@ concurrency:
   group: retry-unacquired-${{ github.repository }}-${{ github.event.workflow_run.id }}
 
 jobs:
-  retry:
-    name: Retry Unacquired Jobs
-
-    if: github.event.workflow_run.conclusion == 'failure'
+  check:
+    name: Check Runners
 
     runs-on: ubuntu-latest
     timeout-minutes: 350
